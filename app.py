@@ -19,10 +19,10 @@ SETTINGS = DATA / "settings.json"
 LANGS = {"Auto-detect": None, "Russian": "ru", "Arabic": "ar", "Persian": "fa", "Turkish": "tr",
          "Spanish": "es", "French": "fr", "German": "de", "Portuguese": "pt", "Italian": "it",
          "Polish": "pl", "Ukrainian": "uk", "Japanese": "ja", "Korean": "ko", "Chinese": "zh", "Hindi": "hi"}
-# quality -> (model, longest chunk in seconds, beam size, description)
-QUALITY = {"Fast": ("base", 4.0, 1, "Small model, short chunks. Quickest, least accurate."),
-           "Balanced": ("small", 6.0, 3, "Good mix of speed and accuracy."),
-           "Best": ("medium", 10.0, 5, "Most accurate. ~1.5 GB download, best with the GPU on.")}
+# quality -> (model, longest chunk s, beam size, description, silence that ends a line s, live-preview interval s or 0)
+QUALITY = {"Fast": ("small", 3.0, 1, "Quickest: shows a live preview while they talk. Good for most callouts.", 0.35, 1.0),
+           "Balanced": ("small", 5.0, 2, "Live preview and a bit more accurate.", 0.45, 1.5),
+           "Best": ("medium", 8.0, 5, "Most accurate. ~1.5 GB download, best with the GPU on.", 0.6, 0)}
 RATE = 16000
 OVW, OVH, KEY = 640, 360, "#010203"
 ACC, CARD, BD, BG, MUT, IN = "#7c5cff", "#141720", "#242836", "#0b0d12", "#868c9d", "#1b1f2a"
@@ -159,7 +159,7 @@ class Engine:
     def start(self, dev, lang, quality, hide, gpu):
         self.gen += 1; self.run = True
         self.dev, self.lang, self.hide, self.gpu = dev, lang, hide, gpu
-        self.mname, self.maxlen, self.beam, _ = QUALITY[quality]
+        self.mname, self.maxlen, self.beam, _, self.sil, self.step = QUALITY[quality]; self.partial = None
         if dev["kind"] == "app": self.ch, self.rate = 2, 48000
         else: self.ch, self.rate = int(dev["maxInputChannels"]), int(dev["defaultSampleRate"])
         self.audio_q, self.utt_q = queue.Queue(), queue.Queue(maxsize=6)
@@ -225,7 +225,7 @@ class Engine:
         return np.frombuffer(raw[:n], dtype=np.int16).astype(np.float32) / 32768.0
 
     def _segment(self, g):
-        buf, pre, silence, speaking = [], deque(maxlen=3), 0.0, False
+        buf, pre, silence, speaking, last_p = [], deque(maxlen=3), 0.0, False, 0.0
         while self.alive(g):
             try: raw = self.audio_q.get(timeout=0.3)
             except queue.Empty: continue
@@ -234,33 +234,44 @@ class Engine:
             x = to16k(x, self.rate)
             rms = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
             if rms > 0.006:
-                if not speaking: buf, speaking = list(pre), True
+                if not speaking: buf, speaking, last_p = list(pre), True, 0.0
                 buf.append(x); silence = 0.0
             elif speaking:
                 buf.append(x); silence += len(x) / RATE
             else:
                 pre.append(x)
             total = sum(len(b) for b in buf) / RATE
-            if speaking and (silence >= 0.6 or total >= self.maxlen):
+            if speaking and self.step and silence == 0.0 and total >= 0.8 and total - last_p >= self.step:
+                self.partial, last_p = np.concatenate(buf), total  # live preview of what is being said right now
+            if speaking and (silence >= self.sil or total >= self.maxlen):
                 if total > 0.8:
                     try: self.utt_q.put_nowait(np.concatenate(buf))
                     except queue.Full: pass
-                buf, speaking, silence = [], False, 0.0
+                buf, speaking, silence, self.partial = [], False, 0.0, None
+
+    def _run(self, a, beam):
+        segs, info = self.model.transcribe(a, task="translate", language=self.lang, beam_size=beam,
+                                           vad_filter=True, condition_on_previous_text=False,
+                                           without_timestamps=True, temperature=0.0)
+        return " ".join(s.text.strip() for s in segs).strip(), (info.language or "??")
 
     def _transcribe(self, g):
         while self.alive(g):
-            try: a = self.utt_q.get(timeout=0.3)
-            except queue.Empty: continue
+            kind = "final"
+            try: a = self.utt_q.get(timeout=0.05)
+            except queue.Empty:
+                a, self.partial, kind = self.partial, None, "live"
+                if a is None: continue
             try:
-                segs, info = self.model.transcribe(a, task="translate", language=self.lang, beam_size=self.beam,
-                                                   vad_filter=True, condition_on_previous_text=False,
-                                                   without_timestamps=True)
-                text = " ".join(s.text.strip() for s in segs).strip()
+                text, lang = self._run(a, self.beam if kind == "final" else 1)
             except Exception as e:
                 self.post("status", f"Transcribe error: {e}"); continue
-            if len(text) < 2: continue
-            if self.hide and info.language == "en": continue
-            self.post("line", (text, info.language or "??"))
+            skip = len(text) < 2 or (self.hide and lang == "en")
+            if kind == "final":
+                if not skip: self.post("line", (text, lang))
+                self.post("live", "")
+            elif not skip:
+                self.post("live", text)
 
 class App(ctk.CTk):
     def __init__(self):
@@ -271,9 +282,10 @@ class App(ctk.CTk):
         self.cfg, self.uiq = load_cfg(), queue.Queue()
         self.engine = Engine(lambda k, v: self.uiq.put((k, v)))
         self.sources, self.running, self.overlay, self.lines, self.pending = [], False, None, [], None
+        self.live_text, self.live_ts = "", 0.0
         self.build(); self.refresh_sources()
         self.protocol("WM_DELETE_WINDOW", self.close)
-        self.after(150, self.pump)
+        self.after(60, self.pump)
         updater.check(lambda r: self.uiq.put(("update", r)))
 
     def card(self, title):
@@ -328,6 +340,8 @@ class App(ctk.CTk):
         self.go.pack(fill="x", pady=(10, 4))
         self.status = ctk.CTkLabel(self.body, text="Ready. Press Start when you’re in a match.", text_color=MUT, anchor="w", wraplength=400, justify="left")
         self.status.pack(anchor="w", padx=2, pady=2)
+        self.live = ctk.CTkLabel(self.body, text="", text_color=ACC, anchor="w", justify="left", wraplength=400, font=("Segoe UI", 14, "italic"))
+        self.live.pack(anchor="w", padx=2)
         self.box = ctk.CTkTextbox(self.body, height=230, font=("Segoe UI", 16), fg_color=CARD, wrap="word", border_width=1, border_color=BD)
         self.box.pack(fill="x", pady=8)
         foot = ctk.CTkFrame(self.body, fg_color="transparent"); foot.pack(fill="x")
@@ -407,8 +421,8 @@ class App(ctk.CTk):
     def refresh_overlay(self):
         if not self.overlay: return
         now, locked = time.time(), bool(self.lock.get())
-        live = [(t, l) for ts, t, l in self.lines if now - ts < min(14, 4 + 0.07 * len(t))][-5:]
-        sig = (tuple(live), locked)
+        live = [(t, l) for ts, t, l in self.lines if now - ts < min(14, 4 + 0.07 * len(t))][-4:]
+        sig = (tuple(live), locked, self.live_text)
         if sig == getattr(self, "_sig", None): return
         self._sig = sig
         cv = self.cv; cv.delete("all"); y = 8
@@ -416,10 +430,11 @@ class App(ctk.CTk):
             self.rrect(2, 2, OVW - 2, OVH - 2, 14, fill="#12141b", outline=ACC, width=2)
             cv.create_text(20, 24, text="Drag to position. Lock the overlay in the app when done.", anchor="w", fill="white", font=("Segoe UI", 11, "bold"))
             y = 52
-        for text, lang in live:
+        items = [(t, l, "white") for t, l in live] + ([(self.live_text, "…", "#aab0c6")] if self.live_text else [])
+        for text, lang, col in items:
             chip = self.rrect(16, y + 9, 52, y + 31, 6, fill="#2b2644")
             cv.create_text(34, y + 20, text=lang.upper()[:3], fill="#a58bff", font=("Segoe UI", 9, "bold"))
-            tid = cv.create_text(64, y + 8, text=text, anchor="nw", fill="white", font=("Segoe UI", 15, "bold"), width=OVW - 94)
+            tid = cv.create_text(64, y + 8, text=text, anchor="nw", fill=col, font=("Segoe UI", 15, "bold"), width=OVW - 94)
             x2, y2 = cv.bbox(tid)[2:]
             bottom = max(y2 + 8, y + 40)
             cv.tag_lower(self.rrect(8, y, x2 + 14, bottom, 12, fill="#16181f"), chip)
@@ -448,10 +463,13 @@ class App(ctk.CTk):
                 k, v = self.uiq.get_nowait()
                 if k == "line": self.add_line(v)
                 elif k == "status": self.status.configure(text=v)
+                elif k == "live": self.live_text, self.live_ts = v, time.time(); self.live.configure(text=v)
                 elif k == "error": self.status.configure(text="Error: " + v); self.set_running(False)
                 elif k == "update": self.on_update(v)
         except queue.Empty: pass
-        self.refresh_overlay(); self.after(150, self.pump)
+        if self.live_text and time.time() - self.live_ts > 3:
+            self.live_text = ""; self.live.configure(text="")
+        self.refresh_overlay(); self.after(60, self.pump)
 
     def close(self):
         self.save(); self.engine.stop(); self.destroy(); os._exit(0)

@@ -1,3 +1,3 @@
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 # Your GitHub "username/repository" where you upload new installers (the repo must be public).
 UPDATE_REPO = "YOUR_GITHUB_USERNAME/vc-translator"
