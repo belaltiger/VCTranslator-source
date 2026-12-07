@@ -137,7 +137,8 @@ def load_model(name, use_gpu, post):
             note = f"GPU setup failed: {type(e).__name__}: {str(e)[:200]}"
     if note: log(note)
     plan.append(("cpu", "int8"))
-    post("status", f"Loading the {name} model (the first time it downloads)…")
+    cached = any((DATA / "models").glob(f"models--*{name}*/snapshots/*/model.bin"))
+    post("status", f"Loading the {name} model…" if cached else f"Downloading the {name} model (one time only)…")
     last = None
     for dev, ct in plan:
         try:
